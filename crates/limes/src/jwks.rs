@@ -11,6 +11,7 @@ use crate::{
 use jsonwebtoken::{Header, Validation, crypto::CryptoProvider};
 use key_cache::KeyCache;
 use keys::VerificationKey;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,8 +102,20 @@ impl JWKSWebAuthenticator {
     /// - If the `issuer_url` does not provide a `/.well-known/openid-configuration` endpoint.
     /// - If the fetched configuration does not contain the required fields.
     pub async fn new(issuer_url: &str, ttl: Option<Duration>) -> Result<Self> {
+        Self::new_with_bearer_token_file(issuer_url, ttl, None).await
+    }
+
+    /// Like [`Self::new`], with an optional bearer token file for discovery and key refresh.
+    /// Each fetch reads the file again. Trust the provider to choose the token recipient:
+    /// the advertised JWKS URL receives the token even on a different HTTPS origin.
+    /// The HTTP client strips credentials on cross-origin redirects.
+    pub async fn new_with_bearer_token_file(
+        issuer_url: &str,
+        ttl: Option<Duration>,
+        token_file: Option<PathBuf>,
+    ) -> Result<Self> {
         require_crypto_provider(CryptoProvider::try_get_default())?;
-        let (keys, issuer, config_url) = JWKSWebAuthenticator::discover(issuer_url, ttl).await?;
+        let (keys, issuer, config_url) = Self::discover(issuer_url, ttl, token_file).await?;
         Ok(Self {
             inner: std::sync::Arc::new(Inner {
                 idp_id: None,
@@ -237,6 +250,7 @@ impl JWKSWebAuthenticator {
     async fn discover(
         issuer_url: &str,
         ttl: Option<Duration>,
+        token_file: Option<PathBuf>,
     ) -> Result<(Arc<KeyCache>, String, url::Url)> {
         let mut url = url::Url::parse(issuer_url)
             .inspect_err(|e| tracing::debug!("Failed to parse issuer url: {e}"))?;
@@ -256,13 +270,18 @@ impl JWKSWebAuthenticator {
             })?
         };
 
+        if token_file.is_some() {
+            reject_userinfo(&url)?;
+        }
         let http = reqwest::Client::builder()
+            .https_only(token_file.is_some())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| Error::internal("Failed to build the HTTP client", e))?;
-        let config = http
-            .get(url.clone())
+        let config = authorize(http.get(url.clone()), token_file.as_deref())
+            .await
+            .map_err(|e| Error::internal("Cannot load discovery credential", e))?
             .send()
             .await
             .map_err(|e| Error::FetchOpenIDWellKnownConfigError {
@@ -278,11 +297,39 @@ impl JWKSWebAuthenticator {
                     source: e,
                 }
             })?;
-        let fetch = key_cache::http_fetch(http, config.jwks_uri.clone());
+        if token_file.is_some() {
+            reject_userinfo(&config.jwks_uri)?;
+        }
+        let fetch = key_cache::http_fetch(http, config.jwks_uri.clone(), token_file);
         let keys = Arc::new(KeyCache::new(fetch, config.jwks_uri, ttl));
         keys.prefetch().await;
         Ok((keys, config.issuer, url))
     }
+}
+
+fn reject_userinfo(target: &url::Url) -> Result<()> {
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(Error::internal(
+            "Invalid authenticated OIDC endpoint",
+            "Discovery and JWKS URLs must not contain credentials",
+        ));
+    }
+    Ok(())
+}
+
+async fn authorize(
+    request: reqwest::RequestBuilder,
+    file: Option<&Path>,
+) -> std::io::Result<reqwest::RequestBuilder> {
+    let Some(file) = file else {
+        return Ok(request);
+    };
+    let token = tokio::fs::read_to_string(file).await?;
+    let token = token.trim();
+    if token.is_empty() || token.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(std::io::Error::other("Invalid OIDC bearer token file"));
+    }
+    Ok(request.bearer_auth(token))
 }
 
 impl Authenticator for JWKSWebAuthenticator {
@@ -534,6 +581,64 @@ mod test {
     use jsonwebtoken::Algorithm;
     use pretty_assertions::assert_eq;
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn authenticated_endpoints_reject_http_and_userinfo() {
+        crate::install_test_jwt_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = std::env::temp_dir().join(format!("limes-http-{}", std::process::id()));
+        use std::io::Write;
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"first")
+            .unwrap();
+        let discover = |issuer| {
+            JWKSWebAuthenticator::new_with_bearer_token_file(issuer, None, Some(path.clone()))
+        };
+        let issuer = format!("http://{addr}");
+        let with_user = format!("http://user@{addr}");
+        assert!(matches!(
+            discover(&issuer).await,
+            Err(Error::FetchOpenIDWellKnownConfigError { source, .. }) if source.is_builder()
+        ));
+        assert!(matches!(
+            discover(&with_user).await,
+            Err(Error::InternalError { reason, .. }) if reason == "Invalid authenticated OIDC endpoint"
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_credentials_follow_rotation() {
+        let client = reqwest::Client::new();
+        let get = || client.get("https://cluster.test/keys");
+        let path = std::env::temp_dir().join(format!("limes-{}-token", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        assert!(authorize(get(), Some(&path)).await.is_err());
+        for token in ["first", "second"] {
+            std::fs::write(&path, format!("{token}\n")).unwrap();
+            let request = authorize(get(), Some(&path))
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
+            let header = &request.headers()["authorization"];
+            assert_eq!(header, &format!("Bearer {token}"));
+            assert!(header.is_sensitive());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(authorize(get(), Some(&path)).await.is_err());
+        assert!(
+            !authorize(get(), None)
+                .await
+                .unwrap()
+                .build()
+                .unwrap()
+                .headers()
+                .contains_key("authorization")
+        );
+    }
 
     // ---- signed-token fixtures ----
 
