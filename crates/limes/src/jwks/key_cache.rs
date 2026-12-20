@@ -35,14 +35,22 @@ const WAIT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Fetches the JWKS. Tests replace the HTTP request.
 pub(super) type Fetch = Arc<dyn Fn() -> FetchFuture + Send + Sync>;
-pub(super) type FetchFuture = Pin<Box<dyn Future<Output = reqwest::Result<KeySet>> + Send>>;
+type FetchError = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type FetchFuture =
+    Pin<Box<dyn Future<Output = std::result::Result<KeySet, FetchError>> + Send>>;
 
 /// Fetches the JWKS at `jwks_uri` with `http`.
-pub(super) fn http_fetch(http: reqwest::Client, jwks_uri: url::Url) -> Fetch {
+pub(super) fn http_fetch(
+    http: reqwest::Client,
+    jwks_uri: url::Url,
+    token_file: Option<std::path::PathBuf>,
+) -> Fetch {
     Arc::new(move || {
         let request = http.get(jwks_uri.clone());
+        let token_file = token_file.clone();
         Box::pin(async move {
-            let jwks = request
+            let jwks = super::authorize(request, token_file.as_deref())
+                .await?
                 .send()
                 .await?
                 .error_for_status()?
@@ -77,7 +85,7 @@ struct Attempt {
 
 #[derive(Clone)]
 enum Failure {
-    Fetch(Arc<reqwest::Error>),
+    Fetch(Arc<dyn std::error::Error + Send + Sync>),
     /// The fetch ended before it finished: it panicked, or its runtime shut down.
     Interrupted,
     /// The fetch had not finished [`WAIT_LIMIT`] after it started.
@@ -262,7 +270,7 @@ impl KeyCache {
             finish.finished = true;
             finish
                 .cache
-                .finish(finish.id, result.map_err(|e| Failure::Fetch(Arc::new(e))));
+                .finish(finish.id, result.map_err(|e| Failure::Fetch(e.into())));
         });
         Some(fetch)
     }
@@ -458,9 +466,11 @@ mod test {
                         Response::Keys(kids) => {
                             Ok(KeySet::parse(serde_json::from_value(jwks(&kids)).unwrap()))
                         }
-                        Response::Fail => {
-                            Err(reqwest::Client::new().get("not a url").build().unwrap_err())
-                        }
+                        Response::Fail => Err(reqwest::Client::new()
+                            .get("not a url")
+                            .build()
+                            .unwrap_err()
+                            .into()),
                         Response::Panic => panic!("the fetch panicked"),
                     }
                 })
@@ -877,7 +887,7 @@ mod test {
 
     async fn http_cache(http: reqwest::Client, uri: &url::Url) -> Arc<KeyCache> {
         let cache = Arc::new(KeyCache::new(
-            http_fetch(http, uri.clone()),
+            http_fetch(http, uri.clone(), None),
             uri.clone(),
             None,
         ));
